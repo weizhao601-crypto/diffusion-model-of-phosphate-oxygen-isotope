@@ -1,0 +1,355 @@
+# --- 0. 加载程序包 ---
+# 确保 DEoptim 和 parallel 包已经安装
+if (!require("DEoptim")) install.packages("DEoptim")
+if (!require("parallel")) install.packages("parallel")
+library(DEoptim)
+library(parallel)
+
+# --- 1. 定义观测数据、固定参数与模型结构 ---
+# 观测数据
+depth_obs <- c(0, 0.5, 1, 2, 3, 4,
+               5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
+P_obs     <- c(0.113430171,
+               0.087503208, 0.119911882, 0.239823587, 0.110189256, 0.132162304, 0.116670966,
+               0.169172905, 0.090744003, 0.090744124, 0.505315045, 0.068058077, 0.093984919,
+               0.123152677, 0.055094535, 0.071298872, 0.090744124, 0.090744124, 0.210526316,
+               0.315789474, 0.421052632)
+delta_obs <- c(19.8, 18.1, 18.0,
+               15.7, 16.0, 15.8, 14.8, 14.7, 14.3, 14.6, 13.4, 16.2, 16.7, 16.6, 16.5, 16.7,
+               17.4, 17.1, 17.6, 17.6, 17.0)
+Chl_obs   <- c(34.9, 34.4, 33.7, 36.2,
+               19.5, 14.4, 5.6, 1.6, 1.6, 2.3, 2.8, 1.5, 1.5, 1.5, 1.5, 1.4, 1.4, 1.4, 1.4,
+               1.4, 1.4)
+OrgP_obs  <- c(0.197562653,
+               0.087373453, 0.087477358, 0.077781009, 0.204044726, 0.071298937, 0.0311122589,
+               0.017225779, 0.032408673, 0.0226860231, 0.159269146, 0.0068187599,
+               0.0019289647, 0.0012963421, 0.00297899769, 0.006481831, 0.00113300296,
+               0.0077780768, 0.01648159, 0.04634452, 0.0612134)
+
+# 物理和化学常数
+R_standard <- 0.0020052
+P_molar_mass <- 30.97 * 1000 # P的摩尔质量 (mg/mol)
+
+# 固定参数
+delta_init <- 17.0        # 初始(湖底)同位素值 (‰)
+sediment_release_rate <- 0.016 # 沉积物释放速率 (μmol/L/hour)
+fixed_K_Chl_others <- 8.0
+fixed_K_P_others   <- 4.0
+
+# 模型结构
+epi_meta_bound <- 7  # 表水层-跃稳层 边界 (m)
+meta_uh_bound  <- 11 # 跃稳层-上层深水 边界 (m)
+uh_bbl_bound   <- 16 # 上层深水-底层边界 边界 (m)
+
+
+# --- 2. 模型模拟函数 (31参数，双限制模型) ---
+model_sim <- function(params) {
+  # 解包31个待优化参数
+  μmax_epi        <- params[1]; μmax_meta        <- params[2]; μmax_uh         <- params[3]; μmax_bbl        <- params[4]
+  alpha_algae_epi <- params[5]; alpha_algae_meta <- params[6]; alpha_algae_uh  <- params[7]; alpha_algae_bbl <- params[8]
+  alpha_org_epi   <- params[9]; alpha_org_meta   <- params[10]; alpha_org_uh   <- params[11]; alpha_org_bbl   <- params[12]
+  K_Chl_meta      <- params[13]
+  K_P_meta        <- params[14]
+  f_chl_epi       <- params[15]; f_chl_meta       <- params[16]; f_chl_uh        <- params[17]; f_chl_bbl       <- params[18]
+  f_orgp_epi      <- params[19]; f_orgp_meta      <- params[20]; f_orgp_uh       <- params[21]; f_orgp_bbl      <- params[22]
+  V_mix_epi       <- params[23]; V_mix_meta       <- params[24]; V_mix_uh        <- params[25]; V_mix_bbl       <- params[26]
+  k_org_epi       <- params[27]; k_org_meta       <- params[28]; k_org_uh        <- params[29]; k_org_bbl       <- params[30]
+  delta_bottom    <- params[31]
+  
+  dz <- -0.1; z <- seq(max(depth_obs), min(depth_obs), by = dz); n <- length(z)
+  Chl  <- approx(depth_obs, Chl_obs, xout = z, rule = 2)$y
+  OrgP <- approx(depth_obs, OrgP_obs, xout = z, rule = 2)$y
+  
+  layer_indices <- ifelse(z < epi_meta_bound, 1, ifelse(z <= meta_uh_bound, 2, ifelse(z <= uh_bbl_bound, 3, 4)))
+  μmax_vec        <- c(μmax_epi, μmax_meta, μmax_uh, μmax_bbl)[layer_indices]
+  alpha_algae_vec <- c(alpha_algae_epi, alpha_algae_meta, alpha_algae_uh, alpha_algae_bbl)[layer_indices]
+  alpha_org_vec   <- c(alpha_org_epi, alpha_org_meta, alpha_org_uh, alpha_org_bbl)[layer_indices]
+  K_Chl_vec       <- c(fixed_K_Chl_others, K_Chl_meta, fixed_K_Chl_others, fixed_K_Chl_others)[layer_indices]
+  K_P_vec         <- c(fixed_K_P_others, K_P_meta, fixed_K_P_others, fixed_K_P_others)[layer_indices]
+  f_chl_vec       <- c(f_chl_epi, f_chl_meta, f_chl_uh, f_chl_bbl)[layer_indices]
+  f_orgp_vec      <- c(f_orgp_epi, f_orgp_meta, f_orgp_uh, f_orgp_bbl)[layer_indices]
+  V_mix_vec       <- c(V_mix_epi, V_mix_meta, V_mix_uh, V_mix_bbl)[layer_indices]
+  k_org_vec       <- c(k_org_epi, k_org_meta, k_org_uh, k_org_bbl)[layer_indices]
+  
+  S_sed <- sediment_release_rate * 24 * P_molar_mass / 1e6
+  R_sed <- R_standard * (1 + delta_bottom / 1000)
+  S_sed_18 <- S_sed * R_sed / (1 + R_sed)
+  S_sed_16 <- S_sed - S_sed_18
+  P <- numeric(n); delta <- numeric(n); R <- numeric(n)
+  uptake_flux_vec <- numeric(n); mineralization_flux_vec <- numeric(n); sediment_flux_vec <- numeric(n)
+  delta_uptake_vec <- numeric(n); delta_mineralization_vec <- numeric(n)
+  bottom_obs_idx <- which.max(depth_obs)
+  P[1] <- P_obs[bottom_obs_idx]
+  delta[1] <- delta_init
+  R[1] <- R_standard * ((delta[1] / 1000) + 1)
+  P_18 <- P[1] * R[1] / (1 + R[1]); P_16 <- P[1] - P_18
+  for (i in 2:n) {
+    P_18_prev <- max(P_18, 1e-10); P_16_prev <- max(P_16, 1e-10)
+    P_tot_prev <- P_18_prev + P_16_prev; R[i-1] <- P_18_prev / P_16_prev
+    uptake <- μmax_vec[i] * Chl[i] / (K_Chl_vec[i] + Chl[i]) * P_tot_prev / (K_P_vec[i] + P_tot_prev)
+    mineralization <- k_org_vec[i] * OrgP[i]
+    dynamic_alpha_algae <- max(0.970, min(0.999, alpha_algae_vec[i] - f_chl_vec[i] * Chl[i]))
+    dynamic_alpha_org   <- max(0.970, min(0.999, alpha_org_vec[i] - f_orgp_vec[i] * OrgP[i]))
+    P_frac_prev <- R[i-1] / (1 + R[i-1])
+    uptake_18 <- uptake * P_frac_prev * dynamic_alpha_algae
+    uptake_16 <- uptake * (1 - P_frac_prev * dynamic_alpha_algae)
+    mineralization_18 <- mineralization * P_frac_prev * dynamic_alpha_org
+    mineralization_16 <- mineralization * (1 - P_frac_prev * dynamic_alpha_org)
+    uptake_flux_vec[i] <- uptake
+    mineralization_flux_vec[i] <- mineralization
+    R_uptake <- ifelse(uptake_16 > 0, uptake_18 / uptake_16, NA)
+    delta_uptake_vec[i] <- ifelse(!is.na(R_uptake), (R_uptake / R_standard - 1) * 1000, NA)
+    R_mineralization <- ifelse(mineralization_16 > 0, mineralization_18 / mineralization_16, NA)
+    delta_mineralization_vec[i] <- ifelse(!is.na(R_mineralization), (R_mineralization / R_standard - 1) * 1000, NA)
+    if (layer_indices[i] == 4) {
+      dP_18_dz <- (mineralization_18 - uptake_18 + S_sed_18) / V_mix_vec[i]
+      dP_16_dz <- (mineralization_16 - uptake_16 + S_sed_16) / V_mix_vec[i]
+      sediment_flux_vec[i] <- S_sed
+    } else {
+      dP_18_dz <- (mineralization_18 - uptake_18) / V_mix_vec[i]
+      dP_16_dz <- (mineralization_16 - uptake_16) / V_mix_vec[i]
+    }
+    P_18 <- P_18_prev + dP_18_dz * dz
+    P_16 <- P_16_prev + dP_16_dz * dz
+    P[i] <- max(P_18 + P_16, 1e-10)
+    R[i] <- max(P_18, 1e-10) / max(P_16, 1e-10)
+    delta[i] <- (R[i] / R_standard - 1) * 1000
+    if (!is.finite(delta[i])) delta[i] <- delta[i-1]
+  }
+  idx_obs <- sapply(depth_obs, function(x) which.min(abs(z - x)))
+  return(data.frame(P_pred = P[idx_obs], delta_pred = delta[idx_obs], uptake_flux = uptake_flux_vec[idx_obs],
+                    mineralization_flux = mineralization_flux_vec[idx_obs], sediment_flux = sediment_flux_vec[idx_obs],
+                    delta_uptake = delta_uptake_vec[idx_obs], delta_mineralization = delta_mineralization_vec[idx_obs]))
+}
+
+# --- 3. 目标函数 (浓度最优版) ---
+objective <- function(params) {
+  pred <- tryCatch(model_sim(params), error = function(e) return(NULL))
+  if (is.null(pred) || any(!is.finite(as.matrix(pred)))) {
+    return(1e10)
+  }
+  err_P <- sum((pred$P_pred - P_obs)^2)
+  err_delta <- sum((pred$delta_pred - delta_obs)^2)
+  concentration_weight <- 100
+  total_error <- err_P * concentration_weight + err_delta
+  return(total_error)
+}
+
+# --- 4. DEoptim 参数优化 (31个参数) ---
+lower_full <- c(rep(0.01, 4), rep(0.990, 4), rep(0.990, 4), rep(1, 4), rep(0.01, 4), rep(0, 4), rep(0, 4),
+                c(0.1, 1e-5, 0.01, 1e-4), c(0.001, 0.1, 0.01, 0.1),
+                15)
+upper_full <- c(rep(1, 4), rep(0.999, 4), rep(0.999, 4), rep(100, 4), rep(1, 4), rep(0.001, 4), rep(0.001, 4),
+                c(2, 0.1, 0.5, 0.05), c(0.1, 0.8, 0.5, 1.0),
+                20)
+
+indices_to_remove <- c(13, 15, 16, 17, 19, 20)
+lower <- lower_full[-indices_to_remove]
+upper <- upper_full[-indices_to_remove]
+
+n_cores <- detectCores() - 1
+if (n_cores < 1) n_cores <- 1
+cl <- makeCluster(n_cores)
+
+set.seed(123)
+fit <- DEoptim(objective, lower, upper, control = list(
+  itermax = 200,
+  trace = TRUE,
+  NP = 500,
+  parallelType = 1,
+  cluster = cl,
+  parVar = c("model_sim", "depth_obs", "P_obs", "delta_obs", "Chl_obs", "OrgP_obs",
+             "R_standard", "P_molar_mass", "delta_init", "sediment_release_rate",
+             "epi_meta_bound", "meta_uh_bound", "uh_bbl_bound",
+             "fixed_K_Chl_others", "fixed_K_P_others")
+))
+
+try(stopCluster(cl), silent = TRUE)
+
+# --- 5. 结果分析与可视化 ---
+rmse <- function(obs, pred) sqrt(mean((obs - pred)^2))
+
+best_params <- fit$optim$bestmem
+param_names_full <- c(paste0(rep(c("μmax", "alpha_algae", "alpha_org", "K_Chl", "K_P", "f_chl", "f_orgp", "V_mix", "k_org"), each=4),
+                             c("_epi", "_meta", "_uh", "_bbl")), "delta_bottom")
+param_names <- param_names_full[-indices_to_remove]
+names(best_params) <- param_names
+cat('\n--- 最优参数 (31个) ---\n')
+print(best_params)
+
+cat('\n--- 固定参数 (6个) ---\n')
+cat(sprintf("fixed_K_Chl (epi, uh, bbl): %.1f\n", fixed_K_Chl_others))
+cat(sprintf("fixed_K_P (epi, uh, bbl):   %.1f\n", fixed_K_P_others))
+
+pred <- model_sim(best_params)
+
+delta_sediment <- ifelse(pred$sediment_flux > 0, best_params["delta_bottom"], NA)
+cav <- data.frame(depth = depth_obs,
+                  P_obs = P_obs, P_pred = pred$P_pred,
+                  delta_obs = delta_obs, delta_pred = pred$delta_pred,
+                  uptake_flux = pred$uptake_flux,
+                  mineralization_flux = pred$mineralization_flux,
+                  sediment_flux = pred$sediment_flux,
+                  delta_uptake = pred$delta_uptake,
+                  delta_mineralization = pred$delta_mineralization,
+                  delta_sediment = delta_sediment)
+cat("\n--- 观测值、模拟值与完整通量分析 ---\n")
+print(cav)
+
+rmse_P <- rmse(P_obs, pred$P_pred)
+rmse_delta <- rmse(delta_obs, pred$delta_pred)
+cat(sprintf("\n磷酸盐 RMSE: %.4f\n", rmse_P))
+cat(sprintf("δ18O RMSE: %.4f\n", rmse_delta))
+
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 2))
+plot(P_obs, depth_obs, pch = 16, col = "blue", ylab = "深度 (m)", xlab = "磷酸盐 (mg/L)",
+     main = "磷酸盐垂向剖面拟合 (双限制模型)", ylim = rev(range(depth_obs)), las = 1)
+lines(pred$P_pred, depth_obs, col = "red", lwd = 2)
+abline(h = epi_meta_bound, col = "darkgrey", lty = 2, lwd = 1.5)
+abline(h = meta_uh_bound, col = "darkgrey", lty = 2, lwd = 1.5)
+abline(h = uh_bbl_bound, col = "darkgrey", lty = 2, lwd = 1.5)
+legend("bottomright", legend = c("观测值", "模拟值", "分层边界"), col = c("blue", "red", "darkgrey"),
+       pch = c(16, NA, NA), lty = c(NA, 1, 2), bty = "n")
+
+plot(delta_obs, depth_obs, pch = 16, col = "blue", ylab = "", xlab = "δ18Op (‰)",
+     main = "δ18Op 垂向剖面拟合 (双限制模型)", ylim = rev(range(depth_obs)), las = 1)
+lines(pred$delta_pred, depth_obs, col = "red", lwd = 2)
+abline(h = epi_meta_bound, col = "darkgrey", lty = 2, lwd = 1.5)
+abline(h = meta_uh_bound, col = "darkgrey", lty = 2, lwd = 1.5)
+abline(h = uh_bbl_bound, col = "darkgrey", lty = 2, lwd = 1.5)
+legend("bottomright", legend = c("观测值", "模拟值", "分层边界"), col = c("blue", "red", "darkgrey"),
+       pch = c(16, NA, NA), lty = c(NA, 1, 2), bty = "n")
+
+plot(fit$member$bestvalit, type = 'l', col = 'blue', lwd = 2,
+     xlab = "迭代次数", ylab = "最优目标函数值", main = "DEoptim 收敛过程")
+
+par(mfrow = c(1, 1))
+
+# --- 5b. 输出用于绘图的核心数据 ---
+cat("\n--- 正在输出用于绘图的核心拟合数据 ---\n")
+output_filename_fit <- "model_fit_and_flux_data.csv"
+write.csv(cav, output_filename_fit, row.names = FALSE, fileEncoding = "UTF-8")
+cat(sprintf("核心绘图数据已成功保存到文件: %s\n", output_filename_fit))
+
+# --- 5c. 输出收敛过程图的数据 ---
+convergence_data <- data.frame(
+  iteration = 1:length(fit$member$bestvalit),
+  objective_value = fit$member$bestvalit
+)
+output_filename_conv <- "convergence_data.csv"
+write.csv(convergence_data, output_filename_conv, row.names = FALSE, fileEncoding = "UTF-8")
+cat(sprintf("收敛过程数据已成功保存到文件: %s\n", output_filename_conv))
+
+
+# --- 6. 敏感性分析 (针对 11m 以上, 即 epi 和 meta 层的 alpha_algae) ---
+cat("\n--- 6. 正在进行 表水层(epi)和跃变层(meta) alpha_algae 敏感性分析 ---\n")
+
+# 1. 针对11m以上，即表水层(epi)和跃变层(meta)的alpha_algae进行同步测试
+# 根据 param_names 定义, 它们是第 5 和第 6 个参数
+alpha_algae_indices_to_change <- c(5, 6)
+
+# 2. 提取最优解中 epi 和 meta 的 alpha_algae 基础值
+base_alpha_algae <- best_params[alpha_algae_indices_to_change]
+cat("最优解中的 alpha_algae_epi 和 alpha_algae_meta 基础值:\n")
+print(base_alpha_algae)
+
+# 3. 定义要测试的“偏移量”范围
+shift_range <- seq(-0.005, 0.005, by = 0.0005)
+cat("\n将要测试的偏移量范围: from", min(shift_range), "to", max(shift_range), "\n\n")
+
+# 4. 创建一个列表来存储每次模拟的结果
+sensitivity_results <- list()
+
+# 5. 循环遍历每个偏移量
+# 在第6部分的 for 循环内
+for (shift in shift_range) {
+  cat(sprintf("  -> 正在测试 epi+meta 偏移量 = %+.4f\n", shift))
+  
+  temp_params <- best_params
+  new_alphas <- base_alpha_algae + shift
+  new_alphas <- pmax(0.990, pmin(1.000, new_alphas))
+  temp_params[alpha_algae_indices_to_change] <- new_alphas
+  
+  # --- 在这里加入打印验证 ---
+  cat("   当前模拟使用的alpha_algae (epi, meta)是: ", temp_params[alpha_algae_indices_to_change], "\n")
+  
+  pred_sens <- model_sim(temp_params)
+  sensitivity_results[[sprintf("shift_%.4f", shift)]] <- pred_sens
+}
+
+cat("--- 敏感性分析完成 ---\n\n")
+
+
+# --- 7. 可视化敏感性分析结果 (针对 epi 和 meta 层) ---
+cat("--- 7. 正在生成敏感性分析结果图 ---\n")
+
+par(mar = c(5, 5, 4, 2))
+
+plot(delta_obs, depth_obs,
+     pch = 19, col = "black", cex = 1.2,
+     ylab = "深度 (m)", xlab = "δ18Op (‰)",
+     main = expression(paste("模型对 ", alpha[algae], " (epi+meta层) 的敏感性")),
+     ylim = rev(range(depth_obs)),
+     xlim = range(c(delta_obs, unlist(lapply(sensitivity_results, function(x) x$delta_pred)))),
+     las = 1,
+     cex.lab = 1.2, cex.axis = 1.1, cex.main = 1.5)
+
+for (res in sensitivity_results) {
+  lines(res$delta_pred, depth_obs, col = rgb(0, 0, 1, 0.15), lwd = 2)
+}
+
+lines(pred$delta_pred, depth_obs, col = "red", lwd = 3)
+
+points(delta_obs, depth_obs, pch = 19, col = "black", cex = 1.2)
+points(delta_obs, depth_obs, pch = 21, col = "white", cex = 1.2)
+
+legend("bottomright",
+       legend = c("观测值 (Observed)",
+                  "最优拟合 (Best Fit)",
+                  expression(paste(alpha[algae], " (epi+meta) 变化范围"))),
+       col = c("black", "red", "blue"),
+       lty = c(NA, 1, 1),
+       pch = c(19, NA, NA),
+       lwd = c(NA, 3, 3),
+       pt.cex = 1.2,
+       cex = 1.1,
+       bg = "white")
+
+abline(h = epi_meta_bound, col = "grey50", lty = 2, lwd = 1.5)
+abline(h = meta_uh_bound, col = "grey50", lty = 2, lwd = 1.5)
+abline(h = uh_bbl_bound, col = "grey50", lty = 2, lwd = 1.5)
+
+cat("--- 绘图完成 ---\n")
+
+
+# --- 8. 输出敏感性分析的详细数据 ---
+if (exists("sensitivity_results") && length(sensitivity_results) > 0) {
+  
+  cat("\n--- 8. 正在整理并输出敏感性分析数据 ---\n")
+  
+  combined_results_list <- list()
+  
+  for (shift_name in names(sensitivity_results)) {
+    shift_value <- as.numeric(sub("shift_", "", shift_name))
+    temp_df <- sensitivity_results[[shift_name]]
+    temp_df$depth <- depth_obs
+    temp_df$alpha_shift <- shift_value
+    combined_results_list[[shift_name]] <- temp_df
+  }
+  
+  sensitivity_data_df <- do.call(rbind, combined_results_list)
+  
+  col_order <- c("alpha_shift", "depth", "P_pred", "delta_pred", "uptake_flux", 
+                 "mineralization_flux", "sediment_flux", "delta_uptake", 
+                 "delta_mineralization")
+  sensitivity_data_df <- sensitivity_data_df[, col_order]
+  
+  output_filename <- "sensitivity_analysis_data.csv"
+  write.csv(sensitivity_data_df, output_filename, row.names = FALSE, fileEncoding = "UTF-8")
+  
+  cat(sprintf("敏感性分析数据已成功保存到文件: %s\n", output_filename))
+  cat("文件包含", nrow(sensitivity_data_df), "行和", ncol(sensitivity_data_df), "列。\n")
+  
+} else {
+  cat("错误: 未找到 'sensitivity_results' 结果，无法输出敏感性分析数据。\n")
+}
